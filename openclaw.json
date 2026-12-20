@@ -1,0 +1,53 @@
+{
+  "gateway": {
+    "port": 24254,
+    "bind": "127.0.0.1"
+  },
+  "agents": {
+    "ownership": "explicit",
+    "defaults": {
+      "systemAgent": {
+        "agentId": "mayor"
+      },
+      "workspace": "./agents/mayor"
+    },
+    "entries": {
+      "mayor": {
+        "name": "Mayor Evergreen",
+        "workspace": "./agents/mayor",
+        "tools": {
+          "allow": ["exec", "read"],
+          "deny": ["write_raw_ledger"]
+        }
+      },
+      "toymaker": {
+        "name": "Pip the Toymaker",
+        "workspace": "./agents/toymaker",
+        "tools": {
+          "allow": ["exec", "read"]
+        }
+      },
+      "courier": {
+        "name": "Comet the Courier",
+        "workspace": "./agents/courier",
+        "tools": {
+          "allow": ["exec", "read"]
+        }
+      },
+      "auditor": {
+        "name": "Ledger Owl",
+        "workspace": "./agents/auditor",
+        "tools": {
+          "allow": ["exec", "read"]
+        }
+      }
+    }
+  },
+  "skills": {
+    "paths": ["./skills"],
+    "allow": ["clawmas-market"]
+  },
+  "env": {
+    "CLAWMAS_STATE_DIR": "./data"
+  }
+}
