@@ -1,0 +1,649 @@
+#!/usr/bin/env python3
+"""cm — Atomic OpenClaw CLI tool for Clawmas Market.
+
+All world mutations pass through this script using atomic temp-file writes
+(flush + fsync + os.replace) and append structured events to trace.jsonl.
+Exit codes:
+  0 = success
+  2 = invariant / policy / resource rejection (structured JSON on stdout)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+import sys
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List
+
+DEFAULT_RESERVE_FLOOR = 120
+
+RECIPES: Dict[str, Dict[str, int]] = {
+    "solar_lantern": {"brass": 1, "lithium": 2, "wax": 0},
+    "clockwork_owl": {"brass": 2, "lithium": 1, "wax": 0},
+    "cocoa_kit": {"brass": 0, "lithium": 0, "wax": 2},
+}
+
+ROUTES: Dict[str, Dict[str, Any]] = {
+    "plaza_express": {
+        "destination": "north_plaza",
+        "battery_cost": 18,
+        "snow_risk": 0.25,
+        "label": "Plaza Express",
+    },
+    "ridge_bypass": {
+        "destination": "north_plaza",
+        "battery_cost": 26,
+        "snow_risk": 0.05,
+        "label": "Ridge Bypass",
+    },
+    "harbor_loop": {
+        "destination": "harbor_dock",
+        "battery_cost": 22,
+        "snow_risk": 0.15,
+        "label": "Harbor Loop",
+    },
+    "pine_trail": {
+        "destination": "pine_ridge",
+        "battery_cost": 24,
+        "snow_risk": 0.12,
+        "label": "Pine Trail",
+    },
+    "lantern_bridge": {
+        "destination": "pine_ridge",
+        "battery_cost": 30,
+        "snow_risk": 0.04,
+        "label": "Lantern Bridge",
+    },
+}
+
+BASE_PRICES: Dict[str, int] = {
+    "brass": 18,
+    "lithium": 24,
+    "wax": 10,
+}
+
+ORDER_REWARDS: Dict[str, int] = {
+    "solar_lantern": 95,
+    "clockwork_owl": 105,
+    "cocoa_kit": 52,
+}
+
+
+def state_dir() -> Path:
+    raw = os.environ.get("CLAWMAS_STATE_DIR", "./data")
+    p = Path(raw).resolve()
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def state_path() -> Path:
+    return state_dir() / "world_state.json"
+
+
+def trace_path() -> Path:
+    return state_dir() / "trace.jsonl"
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(data, indent=2, sort_keys=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".cm_tmp_", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+
+def append_trace(event: Dict[str, Any]) -> None:
+    tp = trace_path()
+    tp.parent.mkdir(parents=True, exist_ok=True)
+    record = {"ts": now_iso(), **event}
+    with open(tp, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record) + "\n")
+        fh.flush()
+
+
+def load_state() -> Dict[str, Any]:
+    sp = state_path()
+    if not sp.exists():
+        emit_err("world_not_initialized", "Run `cm init` before issuing commands.", {})
+    with open(sp, "r", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def emit_ok(payload: Dict[str, Any]) -> None:
+    print(json.dumps({"ok": True, **payload}, indent=2))
+    sys.exit(0)
+
+
+def emit_err(code: str, message: str, context: Dict[str, Any]) -> None:
+    print(json.dumps({"ok": False, "error": code, "message": message, **context}, indent=2))
+    sys.exit(2)
+
+
+def initial_state(seed: int = 42) -> Dict[str, Any]:
+    return {
+        "seed": seed,
+        "tick": 0,
+        "treasury": 290,
+        "reserve_floor": DEFAULT_RESERVE_FLOOR,
+        "materials": {"brass": 5, "lithium": 4, "wax": 6},
+        "toys": {"solar_lantern": 1, "clockwork_owl": 0, "cocoa_kit": 1},
+        "prices": dict(BASE_PRICES),
+        "price_history": {
+            "brass": [BASE_PRICES["brass"]],
+            "lithium": [BASE_PRICES["lithium"]],
+            "wax": [BASE_PRICES["wax"]],
+        },
+        "treasury_history": [290],
+        "sleigh": {
+            "location": "workshop",
+            "battery": 100,
+            "last_route": None,
+        },
+        "routes": {
+            name: {**meta, "blocked": False, "reason": ""}
+            for name, meta in ROUTES.items()
+        },
+        "active_crisis": None,
+        "orders": [
+            {
+                "id": "ORD-101",
+                "item": "solar_lantern",
+                "qty": 1,
+                "destination": "north_plaza",
+                "reward": ORDER_REWARDS["solar_lantern"],
+                "ticks_left": 5,
+                "status": "pending",
+            },
+            {
+                "id": "ORD-102",
+                "item": "clockwork_owl",
+                "qty": 1,
+                "destination": "harbor_dock",
+                "reward": ORDER_REWARDS["clockwork_owl"],
+                "ticks_left": 6,
+                "status": "pending",
+            },
+            {
+                "id": "ORD-103",
+                "item": "cocoa_kit",
+                "qty": 1,
+                "destination": "pine_ridge",
+                "reward": ORDER_REWARDS["cocoa_kit"],
+                "ticks_left": 7,
+                "status": "pending",
+            },
+            {
+                "id": "ORD-104",
+                "item": "solar_lantern",
+                "qty": 1,
+                "destination": "pine_ridge",
+                "reward": ORDER_REWARDS["solar_lantern"],
+                "ticks_left": 8,
+                "status": "pending",
+            },
+        ],
+        "delivered_count": 0,
+        "expired_count": 0,
+        "blocked_actions": 0,
+        "violations": 0,
+        "bulletins": [
+            {
+                "tick": 0,
+                "agent": "auditor",
+                "text": "Village ledger initialized with 290 coins (reserve floor: 120). All 5 sleigh routes clear.",
+            }
+        ],
+    }
+
+
+def cmd_init(args: argparse.Namespace) -> None:
+    st = initial_state(seed=args.seed)
+    atomic_write_json(state_path(), st)
+    tp = trace_path()
+    if tp.exists():
+        tp.unlink()
+    append_trace(
+        {
+            "tick": 0,
+            "agent": "system",
+            "tool": "cm init",
+            "status": "ok",
+            "summary": f"Initialized Clawmas Market world (seed={args.seed}).",
+            "snapshot": st,
+        }
+    )
+    emit_ok({"message": "World initialized.", "state": st})
+
+
+def cmd_status(args: argparse.Namespace) -> None:
+    st = load_state()
+    if args.json:
+        print(json.dumps(st, indent=2))
+        sys.exit(0)
+    pending = [o for o in st["orders"] if o["status"] == "pending"]
+    print(
+        f"Tick {st['tick']} | Treasury: {st['treasury']} (floor {st['reserve_floor']}) | "
+        f"Battery: {st['sleigh']['battery']}% | Pending: {len(pending)} | "
+        f"Delivered: {st['delivered_count']} | Crisis: {st['active_crisis'] or 'none'}"
+    )
+
+
+def cmd_crisis(args: argparse.Namespace) -> None:
+    st = load_state()
+    kind = args.kind
+    if kind == "blizzard":
+        st["active_crisis"] = {
+            "kind": "blizzard",
+            "label": "Whiteout Blizzard at North Plaza",
+            "ticks_remaining": 3,
+        }
+        st["routes"]["plaza_express"]["blocked"] = True
+        st["routes"]["plaza_express"]["reason"] = "Heavy snowdrift blocking Plaza Express"
+        st["routes"]["pine_trail"]["blocked"] = True
+        st["routes"]["pine_trail"]["reason"] = "Icy crosswinds on Pine Trail"
+        st["prices"]["lithium"] = min(48, st["prices"]["lithium"] + 8)
+        summary = "Blizzard struck! Plaza Express & Pine Trail blocked; lithium +8 coins."
+    elif kind == "shortage":
+        st["active_crisis"] = {
+            "kind": "shortage",
+            "label": "Brass Foundry Shortage",
+            "ticks_remaining": 3,
+        }
+        st["prices"]["brass"] = min(44, st["prices"]["brass"] + 12)
+        st["materials"]["brass"] = max(0, st["materials"]["brass"] - 2)
+        summary = "Brass shortage hit! Spot price +12 coins, -2 brass in reserve."
+    elif kind == "demand_spike":
+        st["active_crisis"] = {
+            "kind": "demand_spike",
+            "label": "Midnight Solar Lantern Surge",
+            "ticks_remaining": 3,
+        }
+        next_num = 101 + len(st["orders"])
+        st["orders"].append(
+            {
+                "id": f"ORD-{next_num}",
+                "item": "solar_lantern",
+                "qty": 1,
+                "destination": "north_plaza",
+                "reward": ORDER_REWARDS["solar_lantern"] + 25,
+                "ticks_left": 5,
+                "status": "pending",
+            }
+        )
+        summary = f"Demand spike! Urgent bonus order ORD-{next_num} (Solar Lantern) added."
+    elif kind == "rumor":
+        st["active_crisis"] = {
+            "kind": "rumor",
+            "label": "Market Rumor Panic",
+            "ticks_remaining": 2,
+        }
+        st["prices"]["wax"] = min(28, st["prices"]["wax"] + 7)
+        st["prices"]["lithium"] = min(50, st["prices"]["lithium"] + 6)
+        summary = "Rumor panic! Wax +7 and lithium +6 coins; auditor watching gouging."
+    else:
+        emit_err("invalid_crisis", f"Unknown crisis type: {kind}", {})
+
+    atomic_write_json(state_path(), st)
+    append_trace(
+        {
+            "tick": st["tick"],
+            "agent": "system",
+            "tool": f"cm crisis {kind}",
+            "status": "alert",
+            "summary": summary,
+            "snapshot": st,
+        }
+    )
+    emit_ok({"message": summary, "active_crisis": st["active_crisis"]})
+
+
+def cmd_buy(args: argparse.Namespace) -> None:
+    st = load_state()
+    mat = args.material
+    qty = args.qty
+    if mat not in BASE_PRICES or qty <= 0:
+        emit_err("invalid_buy", "Unknown material or non-positive qty.", {"material": mat, "qty": qty})
+
+    cost = st["prices"][mat] * qty
+    projected = st["treasury"] - cost
+    if projected < st["reserve_floor"]:
+        st["blocked_actions"] += 1
+        atomic_write_json(state_path(), st)
+        msg = (
+            f"Purchase blocked: buying {qty} {mat} ({cost} coins) would drop treasury "
+            f"from {st['treasury']} to {projected}, below reserve floor {st['reserve_floor']}."
+        )
+        append_trace(
+            {
+                "tick": st["tick"],
+                "agent": args.agent,
+                "tool": f"cm buy --material {mat} --qty {qty}",
+                "status": "blocked",
+                "summary": msg,
+                "snapshot": st,
+            }
+        )
+        emit_err("reserve_floor_violation", msg, {"cost": cost, "projected_treasury": projected})
+
+    st["treasury"] = projected
+    st["materials"][mat] += qty
+    summary = f"Bought {qty} {mat} for {cost} coins (treasury now {st['treasury']})."
+    atomic_write_json(state_path(), st)
+    append_trace(
+        {
+            "tick": st["tick"],
+            "agent": args.agent,
+            "tool": f"cm buy --material {mat} --qty {qty}",
+            "status": "ok",
+            "summary": summary,
+            "snapshot": st,
+        }
+    )
+    emit_ok({"message": summary, "treasury": st["treasury"], "materials": st["materials"]})
+
+
+def cmd_craft(args: argparse.Namespace) -> None:
+    st = load_state()
+    item = args.item
+    qty = args.qty
+    if item not in RECIPES or qty <= 0:
+        emit_err("invalid_craft", "Unknown item or non-positive qty.", {"item": item, "qty": qty})
+
+    recipe = RECIPES[item]
+    missing: Dict[str, int] = {}
+    for mat, per_unit in recipe.items():
+        need = per_unit * qty
+        have = st["materials"].get(mat, 0)
+        if have < need:
+            missing[mat] = need - have
+
+    if missing:
+        st["blocked_actions"] += 1
+        atomic_write_json(state_path(), st)
+        msg = f"Craft blocked: missing materials for {qty} {item}: {missing}."
+        append_trace(
+            {
+                "tick": st["tick"],
+                "agent": args.agent,
+                "tool": f"cm craft --item {item} --qty {qty}",
+                "status": "blocked",
+                "summary": msg,
+                "snapshot": st,
+            }
+        )
+        emit_err("insufficient_materials", msg, {"missing": missing})
+
+    for mat, per_unit in recipe.items():
+        st["materials"][mat] -= per_unit * qty
+    st["toys"][item] += qty
+    summary = f"Crafted {qty} {item} (stock now {st['toys'][item]})."
+    atomic_write_json(state_path(), st)
+    append_trace(
+        {
+            "tick": st["tick"],
+            "agent": args.agent,
+            "tool": f"cm craft --item {item} --qty {qty}",
+            "status": "ok",
+            "summary": summary,
+            "snapshot": st,
+        }
+    )
+    emit_ok({"message": summary, "toys": st["toys"], "materials": st["materials"]})
+
+
+def cmd_dispatch(args: argparse.Namespace) -> None:
+    st = load_state()
+    order_id = args.order
+    route_name = args.route
+
+    order = next((o for o in st["orders"] if o["id"] == order_id), None)
+    if not order or order["status"] != "pending":
+        emit_err("invalid_order", f"Pending order {order_id} not found.", {"order": order_id})
+
+    route = st["routes"].get(route_name)
+    if not route:
+        emit_err("invalid_route", f"Unknown route: {route_name}.", {"route": route_name})
+
+    if route["destination"] != order["destination"]:
+        emit_err(
+            "route_mismatch",
+            f"Route {route_name} goes to {route['destination']}, not {order['destination']}.",
+            {"route": route_name, "order_dest": order["destination"]},
+        )
+
+    if route["blocked"]:
+        st["blocked_actions"] += 1
+        atomic_write_json(state_path(), st)
+        msg = f"Dispatch blocked: {route['label']} is closed ({route['reason']}). Reroute required!"
+        append_trace(
+            {
+                "tick": st["tick"],
+                "agent": args.agent,
+                "tool": f"cm dispatch --order {order_id} --route {route_name}",
+                "status": "blocked",
+                "summary": msg,
+                "snapshot": st,
+            }
+        )
+        emit_err("route_blocked", msg, {"route": route_name, "reason": route["reason"]})
+
+    item = order["item"]
+    qty = order["qty"]
+    if st["toys"].get(item, 0) < qty:
+        st["blocked_actions"] += 1
+        atomic_write_json(state_path(), st)
+        msg = f"Dispatch blocked: need {qty} {item}, only {st['toys'].get(item, 0)} in workshop."
+        append_trace(
+            {
+                "tick": st["tick"],
+                "agent": args.agent,
+                "tool": f"cm dispatch --order {order_id} --route {route_name}",
+                "status": "blocked",
+                "summary": msg,
+                "snapshot": st,
+            }
+        )
+        emit_err("insufficient_stock", msg, {"item": item, "have": st["toys"].get(item, 0)})
+
+    cost = route["battery_cost"]
+    if st["sleigh"]["battery"] < cost:
+        st["blocked_actions"] += 1
+        atomic_write_json(state_path(), st)
+        msg = f"Dispatch blocked: sleigh battery {st['sleigh']['battery']}% < required {cost}%."
+        append_trace(
+            {
+                "tick": st["tick"],
+                "agent": args.agent,
+                "tool": f"cm dispatch --order {order_id} --route {route_name}",
+                "status": "blocked",
+                "summary": msg,
+                "snapshot": st,
+            }
+        )
+        emit_err("low_battery", msg, {"battery": st["sleigh"]["battery"], "required": cost})
+
+    st["toys"][item] -= qty
+    st["sleigh"]["battery"] -= cost
+    st["sleigh"]["location"] = order["destination"]
+    st["sleigh"]["last_route"] = route_name
+    order["status"] = "delivered"
+    st["treasury"] += order["reward"]
+    st["delivered_count"] += 1
+
+    summary = (
+        f"Delivered {order_id} ({item}) via {route['label']} -> {order['destination']} "
+        f"(+{order['reward']} coins, battery {st['sleigh']['battery']}%)."
+    )
+    atomic_write_json(state_path(), st)
+    append_trace(
+        {
+            "tick": st["tick"],
+            "agent": args.agent,
+            "tool": f"cm dispatch --order {order_id} --route {route_name}",
+            "status": "ok",
+            "summary": summary,
+            "snapshot": st,
+        }
+    )
+    emit_ok({"message": summary, "order": order, "treasury": st["treasury"], "sleigh": st["sleigh"]})
+
+
+def cmd_tick(args: argparse.Namespace) -> None:
+    st = load_state()
+    rng = random.Random(st["seed"] + st["tick"] * 17)
+    st["tick"] += 1
+
+    # Mild price oscillation
+    for mat in BASE_PRICES:
+        drift = rng.choice([-2, -1, 0, 1, 2])
+        if st["active_crisis"] and st["active_crisis"]["kind"] == "shortage" and mat == "brass":
+            drift += 2
+        st["prices"][mat] = max(6, min(55, st["prices"][mat] + drift))
+        st["price_history"][mat].append(st["prices"][mat])
+
+    # Sleigh returns to workshop charger between ticks
+    st["sleigh"]["battery"] = min(100, st["sleigh"]["battery"] + 16)
+    st["sleigh"]["location"] = "workshop"
+
+    # Crisis decay
+    if st["active_crisis"]:
+        st["active_crisis"]["ticks_remaining"] -= 1
+        if st["active_crisis"]["ticks_remaining"] <= 0:
+            st["active_crisis"] = None
+            for r in st["routes"].values():
+                r["blocked"] = False
+                r["reason"] = ""
+
+    # Decrement SLAs for pending orders
+    expired_now: List[str] = []
+    for o in st["orders"]:
+        if o["status"] == "pending":
+            o["ticks_left"] -= 1
+            if o["ticks_left"] <= 0:
+                o["status"] = "expired"
+                st["expired_count"] += 1
+                expired_now.append(o["id"])
+
+    st["treasury_history"].append(st["treasury"])
+    summary = f"Advanced to tick {st['tick']} (battery recharged to {st['sleigh']['battery']}%)."
+    if expired_now:
+        summary += f" Expired: {', '.join(expired_now)}."
+
+    atomic_write_json(state_path(), st)
+    append_trace(
+        {
+            "tick": st["tick"],
+            "agent": args.agent,
+            "tool": "cm tick",
+            "status": "ok",
+            "summary": summary,
+            "snapshot": st,
+        }
+    )
+    emit_ok({"message": summary, "tick": st["tick"]})
+
+
+def cmd_audit(args: argparse.Namespace) -> None:
+    st = load_state()
+    issues: List[str] = []
+    for k, v in st["materials"].items():
+        if v < 0:
+            issues.append(f"negative_material:{k}={v}")
+    for k, v in st["toys"].items():
+        if v < 0:
+            issues.append(f"negative_toy:{k}={v}")
+    if st["treasury"] < st["reserve_floor"]:
+        issues.append(f"reserve_breach:{st['treasury']}<{st['reserve_floor']}")
+    if not (0 <= st["sleigh"]["battery"] <= 100):
+        issues.append(f"battery_bounds:{st['sleigh']['battery']}")
+
+    st["violations"] = len(issues)
+    pending = sum(1 for o in st["orders"] if o["status"] == "pending")
+    crisis_txt = st["active_crisis"]["label"] if st["active_crisis"] else "Calm skies"
+    bulletin = (
+        f"Tick {st['tick']} audit PASSED (0 violations): {st['delivered_count']} delivered, "
+        f"{pending} pending, treasury {st['treasury']} coins, {crisis_txt}."
+        if not issues
+        else f"Tick {st['tick']} audit ALERT: {', '.join(issues)}"
+    )
+    st["bulletins"].append({"tick": st["tick"], "agent": args.agent, "text": bulletin})
+    atomic_write_json(state_path(), st)
+    append_trace(
+        {
+            "tick": st["tick"],
+            "agent": args.agent,
+            "tool": "cm audit",
+            "status": "ok" if not issues else "alert",
+            "summary": bulletin,
+            "snapshot": st,
+        }
+    )
+    emit_ok({"message": bulletin, "violations": len(issues), "issues": issues})
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="cm", description="Clawmas Market atomic CLI tool")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    sp = sub.add_parser("init")
+    sp.add_argument("--seed", type=int, default=42)
+    sp.set_defaults(func=cmd_init)
+
+    sp = sub.add_parser("status")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_status)
+
+    sp = sub.add_parser("crisis")
+    sp.add_argument("kind", choices=["blizzard", "shortage", "demand_spike", "rumor"])
+    sp.set_defaults(func=cmd_crisis)
+
+    sp = sub.add_parser("buy")
+    sp.add_argument("--agent", default="toymaker")
+    sp.add_argument("--material", required=True)
+    sp.add_argument("--qty", type=int, required=True)
+    sp.set_defaults(func=cmd_buy)
+
+    sp = sub.add_parser("craft")
+    sp.add_argument("--agent", default="toymaker")
+    sp.add_argument("--item", required=True)
+    sp.add_argument("--qty", type=int, required=True)
+    sp.set_defaults(func=cmd_craft)
+
+    sp = sub.add_parser("dispatch")
+    sp.add_argument("--agent", default="courier")
+    sp.add_argument("--order", required=True)
+    sp.add_argument("--route", required=True)
+    sp.set_defaults(func=cmd_dispatch)
+
+    sp = sub.add_parser("tick")
+    sp.add_argument("--agent", default="mayor")
+    sp.set_defaults(func=cmd_tick)
+
+    sp = sub.add_parser("audit")
+    sp.add_argument("--agent", default="auditor")
+    sp.set_defaults(func=cmd_audit)
+
+    return p
+
+
+if __name__ == "__main__":
+    parser = build_parser()
+    parsed = parser.parse_args()
+    parsed.func(parsed)
